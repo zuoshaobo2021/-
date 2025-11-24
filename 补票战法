@@ -1,0 +1,121 @@
+# 补票战法 - BBIShortLongSelector 聚宽完整实现
+from jqlib.technical_analysis import *
+from jqdata import *
+import pandas as pd
+import numpy as np
+
+def initialize(context):
+    """初始化设置"""
+    set_benchmark('000300.XSHG')
+    set_option('use_real_price', True)
+    set_order_cost(OrderCost(
+        open_tax=0, close_tax=0.001,
+        open_commission=0.0003, close_commission=0.0003,
+        min_commission=5), type='stock')
+    
+    # 策略参数
+    context.n_short = 5      # 短期RSV窗口
+    context.n_long = 21      # 长期RSV窗口
+    context.m = 5            # 判别区间长度
+    context.bbi_window = 2   # BBI最小上升窗口
+    context.upper_rsv = 75   # RSV高位阈值
+    context.lower_rsv = 25   # RSV低位阈值
+    
+    # 运行频率
+    run_daily(select_stocks, time='14:50')
+    run_daily(trade_stocks, time='14:55')
+
+def get_rsv(price, n):
+    """计算RSV值"""
+    low = price.rolling(n).min()
+    high = price.rolling(n).max()
+    rsv = (price - low) / (high - low) * 100
+    return rsv
+
+def get_bbi(price):
+    """计算BBI指标"""
+    ma3 = price.rolling(3).mean()
+    ma6 = price.rolling(6).mean()
+    ma12 = price.rolling(12).mean()
+    ma24 = price.rolling(24).mean()
+    bbi = (ma3 + ma6 + ma12 + ma24) / 4
+    return bbi
+
+def select_stocks(context):
+    """选股逻辑"""
+    # 获取股票池
+    stocks = get_index_stocks('000300.XSHG')
+    
+    selected = []
+    for stock in stocks:
+        try:
+            # 获取历史数据
+            df = get_price(stock, 
+                          count=context.m + max(context.n_short, context.n_long) + 10,
+                          end_date=context.current_dt,
+                          frequency='daily',
+                          fields=['close', 'high', 'low'])
+            
+            if len(df) < context.m + max(context.n_short, context.n_long):
+                continue
+                
+            close = df['close']
+            
+            # 计算指标
+            rsv_short = get_rsv(close, context.n_short)
+            rsv_long = get_rsv(close, context.n_long)
+            bbi = get_bbi(close)
+            
+            # 检查条件
+            recent_rsv_short = rsv_short[-context.m:]
+            recent_rsv_long = rsv_long[-context.m:]
+            
+            # 条件1：长短RSV同步高位
+            cond1 = all(recent_rsv_short >= context.upper_rsv) and \
+                   all(recent_rsv_long >= context.upper_rsv)
+            
+            # 条件2：BBI上升趋势
+            recent_bbi = bbi[-context.bbi_window:]
+            cond2 = all(recent_bbi.diff().dropna() > 0)
+            
+            # 条件3：价格位于BBI上方
+            cond3 = close[-1] > bbi[-1]
+            
+            if cond1 and cond2 and cond3:
+                selected.append(stock)
+                
+        except Exception as e:
+            continue
+    
+    context.selected_stocks = selected
+    log.info(f"今日选股结果: {len(selected)}只")
+    log.info(selected)
+
+def trade_stocks(context):
+    """交易执行"""
+    # 卖出逻辑：跌破BBI或RSV转弱
+    for stock in list(context.portfolio.positions.keys()):
+        df = get_price(stock, count=10, end_date=context.current_dt)
+        close = df['close']
+        bbi = get_bbi(close)
+        
+        if close[-1] < bbi[-1] * 0.98:  # 跌破BBI 2%
+            order_target(stock, 0)
+            log.info(f"卖出 {stock} - 跌破BBI")
+    
+    # 买入逻辑
+    if not context.selected_stocks:
+        return
+        
+    cash = context.portfolio.available_cash
+    per_stock_cash = cash / len(context.selected_stocks)
+    
+    for stock in context.selected_stocks:
+        if stock not in context.portfolio.positions:
+            order_value(stock, per_stock_cash)
+            log.info(f"买入 {stock} - 补票信号")
+
+# 回测参数
+start_date = '2024-01-01'
+end_date = '2025-11-24'
+capital_base = 100000
