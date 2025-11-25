@@ -1,0 +1,178 @@
+/*
+ * ESP8266 + DS18B20 一键 AP 配网 & 巴法云体温上传
+ * 首次上电自动进入 AP 配网 → 手机连 ESP8266-Thermo → 192.168.4.1 配网
+ * 配网成功后自动重启并持续上传温度
+ */
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <EEPROM.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <PubSubClient.h>
+
+/*---------- 引脚/常量 ----------*/
+#define ONE_WIRE_BUS 2          // DS18B20 接 GPIO2
+#define LED_PIN      1          // 板载 LED（TX）
+const char* AP_SSID = "ESP8266-Thermo";
+const char* AP_PASS = "12345678";
+const int   EEPROM_SIZE = 96; // 保存 SSID+PASS+UID+TOPIC
+const char* bemfa_host = "bemfa.com";
+const int   bemfa_port = 9501;
+
+/*---------- 全局对象 ----------*/
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+WiFiClient espClient;
+PubSubClient client(espClient);
+ESP8266WebServer server(80);
+
+/*---------- 变量 ----------*/
+char saved_ssid[32] = {0};
+char saved_pass[32] = {0};
+char saved_uid[33]  = {0};
+char saved_topic[32] = {0};
+unsigned long lastPub = 0;
+
+/*---------- 函数声明 ----------*/
+void handleRoot();
+void handleSave();
+void startAP();
+void loadCredentials();
+void saveCredentials(const char* ssid, const char* pass);
+void connectWiFi();
+void reconnectMQTT();
+void publishTemp();
+
+/*========== SETUP ==========*/
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  EEPROM.begin(EEPROM_SIZE);
+  sensors.begin();
+
+  loadCredentials();
+
+  if (strlen(saved_ssid) == 0) {
+    // 无保存信息 → 进入 AP 配网
+    startAP();
+  } else {
+    // 已配网 → 直接连接
+    connectWiFi();
+  }
+}
+
+/*========== LOOP ==========*/
+void loop() {
+  if (strlen(saved_ssid) == 0) {
+    server.handleClient();      // 等待配网
+  } else {
+    if (!client.connected()) reconnectMQTT();
+    client.loop();
+
+    if (millis() - lastPub > 5000) {
+      publishTemp();
+      lastPub = millis();
+    }
+  }
+}
+
+/*========== AP 配网 ==========*/
+void startAP() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  IPAddress IP = WiFi.softAPIP();
+  Serial.println("AP 模式启动，IP: " + IP.toString());
+
+  server.on("/",  handleRoot);
+  server.on("/save", handleSave);
+  server.begin();
+}
+
+void handleRoot() {
+  String html  = "";
+  html += "
+请输入 Wi-Fi 信息
+";
+  html += "
+";
+  html += "SSID:
+
+";
+  html += "密码:
+
+
+";
+  html += "";
+  html += "
+er; gap: 12px;">
+    加个OLED实时显示
+    →
+    接入微信小程序
+    →
+  ");
+  delay(2000);
+  ESP.restart();
+}
+
+/*========== 保存/读取 EEPROM ==========*/
+void saveCredentials(const char* ssid, const char* pass) {
+  EEPROM.put(0, ssid);
+  EEPROM.put(32, pass);
+  EEPROM.commit();
+  strncpy(saved_ssid, ssid, sizeof(saved_ssid));
+  strncpy(saved_pass, pass, sizeof(saved_pass));
+}
+
+void loadCredentials() {
+  EEPROM.get(0, saved_ssid);
+  EEPROM.get(32, saved_pass);
+}
+
+/*========== Wi-Fi & MQTT ==========*/
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(saved_ssid, saved_pass);
+  Serial.print("连接 Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\nWi-Fi 已连接，IP: " + WiFi.localIP().toString());
+
+  // 生成 UID 与 Topic（首次）
+  if (strlen(saved_uid) == 0) {
+    String uid = "thermo_" + String(ESP.getChipId(), HEX);
+    String topic = "temp" + String(ESP.getChipId(), HEX);
+    strncpy(saved_uid, uid.c_str(), sizeof(saved_uid));
+    strncpy(saved_topic, topic.c_str(), sizeof(saved_topic));
+    EEPROM.put(64, saved_uid);
+    EEPROM.put(96, saved_topic);
+    EEPROM.commit();
+  } else {
+    EEPROM.get(64, saved_uid);
+    EEPROM.get(96, saved_topic);
+  }
+
+  client.setServer(bemfa_host, bemfa_port);
+}
+
+void reconnectMQTT() {
+  while (!client.connected()) {
+    Serial.print("尝试 MQTT...");
+    if (client.connect(saved_uid, saved_uid, saved_uid)) {
+      Serial.println("已连接");
+    } else {
+      Serial.print("失败，5 秒后重试...");
+      delay(5000);
+    }
+  }
+}
+
+void publishTemp() {
+  sensors.requestTemperatures();
+  float temp = sensors.getTempCByIndex(0);
+  String payload = "cmd=2&uid=" + String(saved_uid) + "&topic=" + String(saved_topic) + "&msg=" + String(temp);
+  client.publish(saved_topic, payload.c_str());
+  Serial.println("上传温度: " + String(temp) + " °C");
+}
